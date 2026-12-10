@@ -1,0 +1,49 @@
+{
+  "name": "oxlabs/oxpay-invoiceninja",
+  "description": "Native Invoice Ninja v5 cryptocurrency payment driver for OxPay by OxWallet / OxLabs.",
+  "type": "library",
+  "license": "MIT",
+  "homepage": "https://oxwallet.app/oxpay",
+  "keywords": [
+    "invoiceninja",
+    "invoice-ninja",
+    "laravel",
+    "payment-gateway",
+    "crypto",
+    "oxpay",
+    "oxwallet",
+    "oxlabs"
+  ],
+  "authors": [
+    {
+      "name": "OxWallet / OxLabs",
+      "email": "support@oxwallet.app",
+      "homepage": "https://oxwallet.app/oxpay"
+    }
+  ],
+  "support": {
+    "source": "https://github.com/Oxchanger/oxpay-invoiceninja",
+    "issues": "https://github.com/Oxchanger/oxpay-invoiceninja/issues"
+  },
+  "require": {
+    "php": "^8.1",
+    "ext-json": "*",
+    "guzzlehttp/guzzle": "^7.8",
+    "illuminate/http": "^10.0|^11.0",
+    "illuminate/support": "^10.0|^11.0"
+  },
+  "autoload": {
+    "psr-4": {
+      "OxLabs\\OxPayInvoiceNinja\\": "src/"
+    }
+  },
+  "extra": {
+    "laravel": {
+      "providers": [
+        "OxLabs\\OxPayInvoiceNinja\\OxPayServiceProvider"
+      ]
+    }
+  },
+  "minimum-stability": "stable",
+  "prefer-stable": true
+}
