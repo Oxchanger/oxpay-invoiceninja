@@ -87,6 +87,8 @@ class PayWithOxPay
             $existingData['oxpay_invoice_code'] = $invoiceCode;
             $existingData['oxpay_checkout_url'] = $checkoutUrl;
             $existingData['oxpay_status'] = (string) ($invoice['status'] ?? 'NEW');
+            $existingData['oxpay_amount'] = $amountFloat;
+            $existingData['oxpay_currency'] = $currencyCode;
             $paymentHash->data = (object) $existingData;
             $paymentHash->save();
         }
@@ -97,19 +99,31 @@ class PayWithOxPay
     /**
      * Handle customer return from OxPay checkout by verifying current invoice state.
      *
+     * Security: Always uses the server-side stored invoiceCode bound to this PaymentHash.
+     * Never allows request-supplied invoiceCode to override or settle another invoice.
+     *
      * @return mixed
      */
     public function paymentResponse(Request $request)
     {
         $paymentHash = $this->driver->payment_hash;
         $hashData = is_object($paymentHash?->data) ? (array) $paymentHash->data : (array) ($paymentHash?->data ?? []);
-        $invoiceCode = (string) ($request->input('invoiceCode') ?? ($hashData['oxpay_invoice_code'] ?? ''));
+        $storedCode = trim((string) ($hashData['oxpay_invoice_code'] ?? ''));
+        $requestCode = trim((string) ($request->input('invoiceCode') ?? ''));
 
-        if ($invoiceCode === '') {
-            return redirect()->to('/client/invoices')->with('warning', 'Missing OxPay invoice reference.');
+        if ($storedCode === '') {
+            return redirect()->to('/client/invoices')->with('warning', 'Missing server-side OxPay invoice reference.');
         }
 
-        $invoice = $this->driver->getOxPayClient()->getInvoice($invoiceCode);
+        if ($requestCode !== '' && !hash_equals($storedCode, $requestCode)) {
+            return redirect()->to('/client/invoices')->with('error', 'OxPay invoice reference mismatch.');
+        }
+
+        $invoice = $this->driver->getOxPayClient()->getInvoice($storedCode);
+        if (!$this->isInvoiceBoundToPaymentHash($invoice, $paymentHash)) {
+            return redirect()->to('/client/invoices')->with('error', 'OxPay payment verification mismatch.');
+        }
+
         $status = strtoupper((string) ($invoice['status'] ?? ''));
         $txHash = (string) ($invoice['txHash'] ?? $invoice['transactionHash'] ?? '');
 
@@ -125,7 +139,7 @@ class PayWithOxPay
         if ($status === 'PARTIALLY_PAID') {
             return redirect()->to('/client/invoices')->with(
                 'info',
-                'OxPay invoice ' . $invoiceCode . ' is partially paid. Awaiting remaining balance.'
+                'OxPay invoice ' . $storedCode . ' is partially paid. Awaiting remaining balance.'
             );
         }
 
@@ -143,24 +157,94 @@ class PayWithOxPay
     }
 
     /**
+     * Validate that an OxPay invoice strictly belongs to the given Invoice Ninja PaymentHash
+     * (matching invoiceCode, orderId/paymentHash, currency, and paid amount >= expected total).
+     *
+     * @param array<string, mixed> $invoice
+     */
+    public function isInvoiceBoundToPaymentHash(array $invoice, mixed $paymentHash): bool
+    {
+        if ($paymentHash === null) {
+            return false;
+        }
+
+        $hashData = is_object($paymentHash->data) ? (array) $paymentHash->data : (array) ($paymentHash->data ?? []);
+        $storedCode = trim((string) ($hashData['oxpay_invoice_code'] ?? ''));
+        $invoiceCode = trim((string) ($invoice['invoiceCode'] ?? ''));
+        if ($storedCode !== '' && ($invoiceCode === '' || !hash_equals($storedCode, $invoiceCode))) {
+            return false;
+        }
+
+        $expectedHash = trim((string) ($paymentHash->hash ?? ''));
+        $invoiceOrderId = trim((string) ($invoice['orderId'] ?? ($invoice['metadata']['paymentHash'] ?? '')));
+        if ($expectedHash !== '' && $invoiceOrderId !== '' && !hash_equals($expectedHash, $invoiceOrderId)) {
+            return false;
+        }
+        if ($expectedHash !== '' && $invoiceOrderId === '') {
+            return false;
+        }
+
+        $expectedCurrency = strtoupper(trim((string) ($hashData['oxpay_currency'] ?? '')));
+        $paidCurrency = strtoupper(trim((string) ($invoice['currency'] ?? '')));
+        if ($expectedCurrency !== '' && $paidCurrency !== '' && $expectedCurrency !== $paidCurrency) {
+            return false;
+        }
+
+        $expectedAmount = (float) ($hashData['oxpay_amount'] ?? ($paymentHash->fee_total ?? 0));
+        if ($expectedAmount <= 0 && method_exists($paymentHash, 'invoices')) {
+            foreach ($paymentHash->invoices() as $inv) {
+                $expectedAmount += (float) ($inv->amount ?? 0);
+            }
+        }
+        $paidAmount = (float) ($invoice['amount'] ?? 0);
+        if ($expectedAmount > 0 && ($paidAmount <= 0 || ($paidAmount + 0.0001) < $expectedAmount)) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
      * Idempotently create an Invoice Ninja payment record for a paid OxPay invoice.
+     * Enforces both per-PaymentHash idempotency and global transaction_reference uniqueness
+     * so a single paid OxPay invoice/txHash can never settle multiple invoices.
      *
      * @param array<string, mixed> $invoice
      * @return mixed
      */
     public function recordPaymentIfNotExists(array $invoice, string $txHash = '')
     {
-        $invoiceCode = (string) ($invoice['invoiceCode'] ?? '');
+        $invoiceCode = trim((string) ($invoice['invoiceCode'] ?? ''));
         $status = strtoupper((string) ($invoice['status'] ?? 'PAID'));
-        $reference = $txHash !== '' ? $txHash : $invoiceCode;
+        $cleanTx = trim($txHash);
+        $reference = $cleanTx !== '' ? $cleanTx : $invoiceCode;
 
         $paymentHash = $this->driver->payment_hash;
-        if ($paymentHash !== null && !empty($paymentHash->payment_id)) {
+        if ($paymentHash === null || !$this->isInvoiceBoundToPaymentHash($invoice, $paymentHash)) {
+            return null;
+        }
+
+        if (!empty($paymentHash->payment_id)) {
             return $paymentHash->payment;
         }
 
+        // Global cross-invoice uniqueness guard: reject if this txHash or invoiceCode already settled another payment.
+        if (class_exists(\App\Models\Payment::class) && ($reference !== '' || $invoiceCode !== '')) {
+            $refs = array_values(array_unique(array_filter([$reference, $invoiceCode], static fn ($v) => $v !== '')));
+            if (!empty($refs)) {
+                $query = \App\Models\Payment::whereIn('transaction_reference', $refs);
+                if (!empty($paymentHash->company_id)) {
+                    $query->where('company_id', $paymentHash->company_id);
+                }
+                $existing = $query->first();
+                if ($existing !== null) {
+                    return null;
+                }
+            }
+        }
+
         $amount = (float) ($invoice['amount'] ?? ($paymentHash->fee_total ?? 0));
-        if ($amount <= 0 && $paymentHash !== null && method_exists($paymentHash, 'invoices')) {
+        if ($amount <= 0 && method_exists($paymentHash, 'invoices')) {
             foreach ($paymentHash->invoices() as $inv) {
                 $amount += (float) ($inv->amount ?? 0);
             }
@@ -175,7 +259,7 @@ class PayWithOxPay
                 'OxPay payment confirmed (%s). Invoice: %s | TxHash: %s',
                 $status,
                 $invoiceCode,
-                $txHash !== '' ? $txHash : 'n/a'
+                $cleanTx !== '' ? $cleanTx : 'n/a'
             ),
         ];
 

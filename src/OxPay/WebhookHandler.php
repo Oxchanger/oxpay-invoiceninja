@@ -112,21 +112,46 @@ class WebhookHandler
         }
 
         $hashData = is_object($paymentHash->data) ? (array) $paymentHash->data : (array) ($paymentHash->data ?? []);
+        $storedCode = trim((string) ($hashData['oxpay_invoice_code'] ?? ''));
+        if ($storedCode !== '' && $invoiceCode !== '' && !hash_equals($storedCode, $invoiceCode)) {
+            Log::warning('OxPay Invoice Ninja webhook rejected: invoiceCode mismatch.', [
+                'orderId' => $orderId,
+                'expectedInvoiceCode' => $storedCode,
+                'receivedInvoiceCode' => $invoiceCode,
+            ]);
+
+            return response()->json([
+                'ok' => false,
+                'error' => 'Invoice reference mismatch',
+            ], 409);
+        }
+
         $previousStatus = strtoupper((string) ($hashData['oxpay_status'] ?? ''));
-        $hashData['oxpay_invoice_code'] = $invoiceCode !== '' ? $invoiceCode : ($hashData['oxpay_invoice_code'] ?? '');
+        $hashData['oxpay_invoice_code'] = $storedCode !== '' ? $storedCode : $invoiceCode;
         $hashData['oxpay_status'] = $status;
         if ($txHash !== '') {
             $hashData['oxpay_tx_hash'] = $txHash;
         }
 
         if (in_array($status, ['PAID', 'OVERPAID'], true)) {
-            // Idempotent payment recording
+            // Idempotent payment recording with strict invoice binding (invoiceCode, orderId, amount, currency)
             if (empty($paymentHash->payment_id) && $driver !== null) {
                 $driver->setPaymentHash($paymentHash);
                 if (isset($paymentHash->fee_invoice) && $paymentHash->fee_invoice?->client !== null) {
                     $driver->setClient($paymentHash->fee_invoice->client);
                 }
                 $payAction = new PayWithOxPay($driver);
+                if (!$payAction->isInvoiceBoundToPaymentHash($invoice, $paymentHash)) {
+                    Log::warning('OxPay Invoice Ninja webhook rejected: invoice binding mismatch.', [
+                        'orderId' => $orderId,
+                        'invoiceCode' => $invoiceCode,
+                    ]);
+
+                    return response()->json([
+                        'ok' => false,
+                        'error' => 'Invoice binding verification failed',
+                    ], 409);
+                }
                 $payment = $payAction->recordPaymentIfNotExists($invoice, $txHash);
                 if ($payment !== null && isset($payment->id)) {
                     $paymentHash->payment_id = $payment->id;
